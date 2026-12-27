@@ -191,7 +191,7 @@ let check_function func =
             let same = t1 = t2 in
             (* Determine expression type based on operator and operand types *)
             let ty = match op with
-              Add | Sub | Mul | Div | Mod | Pow when same && t1 = Int -> Int
+              Add | Sub | Mul | Div | Mod when same && t1 = Int -> Int
             | Add | Sub | Mul | Div | Mod | Inv when same && t1 = Lint -> Lint
             | Add                               when same && t1 = Point -> Point
 	    | Pow                               when t1 = Lint && t2 = Int -> Lint
@@ -268,6 +268,19 @@ let check_function func =
 	SFor(expr e1, check_int_expr e2, expr e3, check_stmt st)
   | While(p, s) -> SWhile(check_int_expr p, check_stmt s)
   in
+
+  (* Does every path through this statement end in a return? *)
+  let rec returns = function
+      Return _      -> true
+    | Block sl      -> List.exists returns sl
+    | If(_, b1, b2) -> returns b1 && returns b2
+    (* there is no break, so while (1) can only end by returning *)
+    | While(Lit n, _) | For(_, Lit n, _, _) -> n <> 0
+    | _             -> false (* any other loop may end, or not run at all *)
+  in
+  if func.name <> "main" && not (returns (Block func.body)) then
+    raise (Failure ("function " ^ func.name ^ " may finish without returning a value"));
+
   { styp = func.typ;
     sname = func.name;
     sparams = func.params;

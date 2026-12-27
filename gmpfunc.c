@@ -16,22 +16,23 @@ void printl(mpz_t n)
 int rand_func(mpz_t rnd, mpz_t seed, mpz_t max)
 {
     /*rand() into mpzt*/
-    //mpz_t newseed;
-    //mpz_init(newseed);
-    if(mpz_sgn(seed) == 0)
+    mpz_t newseed; /* a copy, so the caller's seed doesn't change */
+    mpz_init_set(newseed, seed);
+    if(mpz_sgn(newseed) == 0)
     {
         srand(time(0));
-        mpz_set_ui(seed, rand());
+        mpz_set_ui(newseed, rand());
     }
 
     gmp_randstate_t state; /*intialize state */
 
     gmp_randinit_mt(state); /* set set state to use the Mersenne Twister Algorithm */
-    gmp_randseed(state, seed); /*seed the state using user input*/
+    gmp_randseed(state, newseed); /*seed the state using user input*/
 
     mpz_urandomm(rnd, state, max); /*generate random int*/
 
     gmp_randclear(state);
+    mpz_clear(newseed);
     return(0);
 }
 
@@ -126,8 +127,23 @@ int lnot_func(mpz_t out, mpz_t in){
     return 0;
 }
 
+/* A negative power is a fraction, and lints drop the fraction, so 2 to the -1 is 0.
+   Only 1 and -1 stay whole: their negative powers equal their positive ones. */
+int pow_func(mpz_t out, mpz_t base, int exp)
+{
+    if(exp < 0 && mpz_cmpabs_ui(base, 1) > 0)
+    {
+        mpz_set_ui(out, 0);
+    }
+    else
+    {
+        mpz_pow_ui(out, base, labs((long) exp));
+    }
+    return(0);
+}
+
 int and_func(mpz_t x, mpz_t y){
-    if(mpz_get_si(x) == 0 || mpz_get_si(y) == 0)
+    if(mpz_sgn(x) == 0 || mpz_sgn(y) == 0)
     {
       return 0;
     }
@@ -138,7 +154,7 @@ int and_func(mpz_t x, mpz_t y){
 }
 
 int or_func(mpz_t x, mpz_t y){
-    if(mpz_get_si(x) == 0 && mpz_get_si(y) == 0)
+    if(mpz_sgn(x) == 0 && mpz_sgn(y) == 0)
     {
       return 0;
     }

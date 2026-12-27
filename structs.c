@@ -30,7 +30,7 @@ void Point(struct point *p, mpz_t i, mpz_t j, struct poly *curve)
 {
     mpz_init_set(p->i, i);
     mpz_init_set(p->j, j);
-    p->curve = curve;
+    Poly(&p->curve, curve->x_coeff, curve->c, curve->mod);
 }
 
 void printpt(struct point *p)
@@ -40,9 +40,10 @@ void printpt(struct point *p)
     printf(",");
     mpz_out_str(stdout, 10, p->j);
     printf("] & ");
-    printc(p->curve);
+    printc(&p->curve);
 }
 struct point *ptadd(struct point *p1, struct point *p2);
+struct point *ptneg(struct point *p1);
 /*
 char *printpt(struct point p){
 
@@ -69,17 +70,33 @@ struct point *ptmul( mpz_t n, struct point *p1)
  
     Poly( curve, xcoeff, c, mod);*/
 
+    /* 0 times p is infinity, the same as p + -p */
+    if( mpz_sgn(n) == 0 )
+    {
+        return ptadd(p1, ptneg(p1));
+    }
+    /* -n times p is the same as n times -p */
+    if( mpz_sgn(n) < 0 )
+    {
+        p1 = ptneg(p1);
+    }
+
     struct point *product = p1;
     //copy n into new mpz_t
     mpz_t i;
     mpz_init(i);
-    mpz_set(i, n);
-    mpz_sub_ui( i, i, (unsigned long) 1);
-    while( mpz_sgn(i) != 0)
+    mpz_abs(i, n);
+    /* double-and-add: the first bit of i is always 1, so start with p1. For each
+       bit after it, double the product, then add p1 if the bit is 1 */
+    for( long bit = (long) mpz_sizeinbase(i, 2) - 2; bit >= 0; bit-- )
     {
-        product = ptadd(product, p1);
-        mpz_sub_ui( i, i, (unsigned long) 1);
+        product = ptadd(product, product);
+        if( mpz_tstbit(i, bit) )
+        {
+            product = ptadd(product, p1);
+        }
     }
+    mpz_clear(i);
     return product;
 }
 /*
@@ -103,9 +120,9 @@ int pteq(struct point *p1, struct point *p2)
 {
     if(mpz_cmp(p1->i, p2->i) == 0 &&
             mpz_cmp(p1->j, p2->j) == 0 &&
-            mpz_cmp(p1->curve->mod, p2->curve->mod) == 0 &&
-            mpz_cmp(p1->curve->c, p2->curve->c) == 0 &&
-            mpz_cmp(p1->curve->x_coeff, p2->curve->x_coeff) == 0)
+            mpz_cmp(p1->curve.mod, p2->curve.mod) == 0 &&
+            mpz_cmp(p1->curve.c, p2->curve.c) == 0 &&
+            mpz_cmp(p1->curve.x_coeff, p2->curve.x_coeff) == 0)
     {
         return 1;
     }
@@ -119,9 +136,9 @@ int ptneq(struct point *p1, struct point *p2)
 {
     if(mpz_cmp(p1->i, p2->i) != 0 ||
             mpz_cmp(p1->j, p2->j) != 0 ||
-            mpz_cmp(p1->curve->mod, p2->curve->mod) != 0 ||
-            mpz_cmp(p1->curve->c, p2->curve->c) != 0 ||
-            mpz_cmp(p1->curve->x_coeff, p2->curve->x_coeff) != 0)
+            mpz_cmp(p1->curve.mod, p2->curve.mod) != 0 ||
+            mpz_cmp(p1->curve.c, p2->curve.c) != 0 ||
+            mpz_cmp(p1->curve.x_coeff, p2->curve.x_coeff) != 0)
     {         
         return 1;
     }
@@ -134,21 +151,13 @@ int ptneq(struct point *p1, struct point *p2)
 
 struct point *ptneg(struct point *p1)
 {
-    struct poly *curve = (struct poly *)malloc(sizeof(struct poly));
     struct point *neg  = (struct point *)malloc(sizeof(struct point));
 
-    mpz_t xcoeff;
-    mpz_init_set(xcoeff, p1->curve->x_coeff);
-
-    mpz_t c;
-    mpz_init_set(c, p1->curve->c);
-
     mpz_t mod;
-    mpz_init_set(mod, p1->curve->mod);
+    mpz_init_set(mod, p1->curve.mod);
 
-    Poly( curve, xcoeff, c, mod);
     if( mpz_sgn(p1->i) == -1 && mpz_sgn(p1->j) == -1 ){
-        Point( neg, p1->i, p1->j, curve);
+        Point( neg, p1->i, p1->j, &p1->curve);
     }
     else{
         mpz_t inv;
@@ -156,13 +165,11 @@ struct point *ptneg(struct point *p1)
         mpz_neg(inv, p1->j);
         mpz_mod(inv, inv, mod);
 
-        Point( neg, p1->i, inv, curve );
+        Point( neg, p1->i, inv, &p1->curve);
 
         mpz_clear(inv);
     }
 
-    mpz_clear(xcoeff);
-    mpz_clear(c);
     mpz_clear(mod);
 
     return neg;
@@ -170,19 +177,13 @@ struct point *ptneg(struct point *p1)
 
 struct point *ptadd(struct point *p1, struct point *p2)
 {
-    struct poly *curve = (struct poly *)malloc(sizeof(struct poly));
     struct point *sum  = (struct point *)malloc(sizeof(struct point));
 
     mpz_t xcoeff;
-    mpz_init_set(xcoeff, p1->curve->x_coeff);
-
-    mpz_t c;
-    mpz_init_set(c, p1->curve->c);
+    mpz_init_set(xcoeff, p1->curve.x_coeff);
 
     mpz_t mod;
-    mpz_init_set(mod, p1->curve->mod);
-
-    Poly( curve, xcoeff, c, mod);
+    mpz_init_set(mod, p1->curve.mod);
 
     mpz_t zero;
     mpz_init_set_str(zero, "0", 10);
@@ -200,13 +201,13 @@ struct point *ptadd(struct point *p1, struct point *p2)
     if( mpz_sgn(p1->i) == -1 && mpz_sgn(p1->j) == -1 ){
         mpz_set(p3x, p2->i);
         mpz_set(p3y, p2->j);
-        Point( sum, p3x, p3y, curve);
+        Point( sum, p3x, p3y, &p1->curve);
 
         
     } else if ( mpz_sgn(p2->i) == -1 && mpz_sgn(p2->j) == -1 ){
         mpz_set(p3x, p1->i);
         mpz_set(p3y, p1->j);
-        Point( sum, p3x, p3y, curve);
+        Point( sum, p3x, p3y, &p1->curve);
 
     }
     else{
@@ -227,16 +228,16 @@ struct point *ptadd(struct point *p1, struct point *p2)
         mpz_mod(p2x, p2->i, mod);
         mpz_mod(p2y, p2->j, mod);
 
-        /* check if they are inverses of one another */
+        /* check if they are inverses of one another: same x, opposite y */
 
         mpz_t neg;
         mpz_init(neg);
         mpz_neg(neg, p2y);
-        if(mpz_congruent_p(p1y, neg, mod))
+        if(mpz_cmp(p1x, p2x) == 0 && mpz_congruent_p(p1y, neg, mod))
         {
             mpz_set_str(p3x, "-1", 10);
             mpz_set_str(p3y, "-1", 10);
-            Point( sum, p3x, p3y, curve);
+            Point( sum, p3x, p3y, &p1->curve);
 
         /*mpz_clear(neg);
         mpz_clear(p1x);
@@ -318,7 +319,7 @@ struct point *ptadd(struct point *p1, struct point *p2)
 
             /* build pt */
 
-            Point( sum, p3x, p3y, curve );
+            Point( sum, p3x, p3y, &p1->curve);
 
             mpz_clear(m);        
             mpz_clear(tmp);
@@ -333,7 +334,6 @@ struct point *ptadd(struct point *p1, struct point *p2)
     }
 
     mpz_clear(xcoeff);
-    mpz_clear(c);
     mpz_clear(zero);
     mpz_clear(mod);
 

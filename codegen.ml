@@ -26,6 +26,7 @@ let translate (globals, functions) =
   (* Get types from the context *)
   let i32_t      = L.i32_type    context
   and i8_t       = L.i8_type     context
+  and i64_t      = L.i64_type    context
   and void_t     = L.void_type   context in
   let string_t   = L.pointer_type (i8_t)
   (* and mpz_t      = L.struct_type context [| (L.i32_type context); (L.i32_type context); (L.pointer_type (L.i64_type context)) |] *)
@@ -52,8 +53,8 @@ let translate (globals, functions) =
   (* Create a map of global variables after creating each *)
   let global_vars : L.llvalue StringMap.t =
     let global_var m (t, n) =
-      let init = match t with
-        _ -> L.const_int (ltype_of_typ t) 0
+      (* const_null works for every type; const_int is only valid for ints *)
+      let init = L.const_null (ltype_of_typ t)
       in StringMap.add n (L.define_global n init the_module) m in
     List.fold_left global_var StringMap.empty globals in
 
@@ -69,8 +70,9 @@ let translate (globals, functions) =
       L.function_type i32_t [| L.pointer_type mpz_t; string_t; i32_t |] in
   let linit_func : L.llvalue =
       L.declare_function "__gmpz_init_set_str" linit_t the_module in
+  (* mpz_init_set_si takes a C long, which is 64 bits *)
   let lcast_t : L.lltype = 
-      L.function_type i32_t [| L.pointer_type mpz_t; i32_t |] in
+      L.function_type i32_t [| L.pointer_type mpz_t; i64_t |] in
   let lcast_func : L.llvalue = 
       L.declare_function "__gmpz_init_set_si" lcast_t the_module in
   let linitdup_t : L.lltype =
@@ -116,7 +118,7 @@ let translate (globals, functions) =
   let lpow_t : L.lltype =
       L.function_type i32_t [| L.pointer_type mpz_t; L.pointer_type mpz_t; i32_t |] in
   let lpow_func : L.llvalue =
-      L.declare_function "__gmpz_pow_ui" lpow_t the_module in
+      L.declare_function "pow_func" lpow_t the_module in
   let linv_t : L.lltype =
       L.function_type i32_t [| L.pointer_type mpz_t; L.pointer_type mpz_t; 
                                L.pointer_type mpz_t |] in
@@ -294,11 +296,19 @@ let translate (globals, functions) =
                    with Not_found -> StringMap.find n global_vars
     in
 
+    (* Reserve stack space for a temporary at the start of the function, which
+       runs once. Reserving it where it's used takes more on every loop step *)
+    let entry_alloca t name =
+      let entry = L.builder_at context (L.instr_begin (L.entry_block the_function)) in
+      L.build_alloca t name entry
+    in
+
     (* Helper function to deal with unassigned lint lits
+       Takes the current builder, so the code goes where the lint is used
        Returns: mpz_t pointer to be used for function args *)
-    let llit_helper i =
+    let llit_helper builder i =
       let lstr = L.build_global_stringptr i "string" builder
-      and space = L.build_alloca (ltype_of_typ A.Lint) "" builder in
+      and space = entry_alloca (ltype_of_typ A.Lint) "" in
       let calls = ignore(L.build_call linit_func
         [| L.build_in_bounds_gep space [| L.const_int i32_t 0 |] "" builder; lstr; L.const_int i32_t 10 |]
         "__gmpz_init_set_str" builder);
@@ -315,19 +325,19 @@ let translate (globals, functions) =
     (* Construct code for an expression; return its value *)
     let rec expr builder ((stype, e) : sexpr) = match e with
         SStrlit i     -> L.build_global_stringptr i "string" builder
-      | SLintlit i    -> llit_helper i (* Pointer to new mpz*)
+      | SLintlit i    -> llit_helper builder i (* Pointer to new mpz*)
       | SLit i        -> L.const_int i32_t i
       | SPtlit (i, j, p) -> (* call our struct initialiser passing in loc of initialisation *)
           let e1' = expr builder i
           and e2' = expr builder j
           and e3' = expr builder p
-          and space = L.build_alloca point_t "tmp_pt" builder
+          and space = entry_alloca point_t "tmp_pt"
           in ignore(L.build_call init_point_func [| space; e1' ; e2'; e3' |] "Point" builder); space
       | SPolylit (i, j, m) -> (* call our struct initialiser passing in loc of initialisation *)
           let e1' = expr builder i
           and e2' = expr builder j
           and e3' = expr builder m
-          and space = L.build_alloca poly_t "tmp_poly" builder
+          and space = entry_alloca poly_t "tmp_poly"
           in ignore(L.build_call init_poly_func [| space; e1' ; e2'; e3' |] "Poly" builder); space
       | SNoexpr       -> L.const_int i32_t 0
       | SId s         -> (match stype with (* Might be better just to have StructType adt? *)
@@ -336,9 +346,11 @@ let translate (globals, functions) =
                         | A.Poly -> L.build_in_bounds_gep (lookup s) [| zero |] s builder
                         | _       -> L.build_load (lookup s) s builder)
       | SAssign (s, ((A.Lint, _) as e1)) -> let e1' = expr builder e1 in
-                (* Here we have a pointer to mpz val *)
-                ignore(L.build_call linitdup_func
-                [| L.build_in_bounds_gep (lookup s) [| zero |] s builder; e1' |] "" builder); e1'
+                (* Copy to a temporary first, so x = x doesn't overwrite x before
+                   reading it *)
+                let tmp = entry_alloca mpz_t "assign_tmp" in
+                ignore(L.build_call linitdup_func [| tmp; e1' |] "" builder);
+                ignore(L.build_store (L.build_load tmp "" builder) (lookup s) builder); e1'
       | SAssign (s, ((A.Point, _) as e1))  ->
           (* For point lits that already have stack allocated, we get element pointer then store *)
           let e1' = expr builder e1 in
@@ -380,7 +392,7 @@ let translate (globals, functions) =
        * Pass this to Add *)
               let e1' = expr builder e1
               and e2' = expr builder e2
-              and tmp = llit_helper "0" in
+              and tmp = llit_helper builder "0" in
               ignore((match operator with
                        A.Add -> L.build_call ladd_func [| tmp; e1'; e2' |] "__gmpz_add" builder
                      | A.Sub -> L.build_call lsub_func [| tmp; e1'; e2' |] "__gmpz_sub" builder
@@ -389,7 +401,7 @@ let translate (globals, functions) =
                                 builder
                      | A.Mod -> L.build_call lmod_func [| tmp; e1'; e2' |] "__gmpz_tdiv_r" 
                                 builder
-                     | A.Pow -> L.build_call lpow_func [| tmp; e1'; e2' |] "__gmpz_pow_ui" 
+                     | A.Pow -> L.build_call lpow_func [| tmp; e1'; e2' |] "pow_func" 
                                 builder
                      | A.Inv -> L.build_call linv_func [| tmp; e1'; e2' |] "__gmpz_invert"
                                 builder (* add handling for inv does not exist *)
@@ -456,7 +468,7 @@ let translate (globals, functions) =
               )
       | SUnop(op, ((A.Lint, _) as e)) ->
               let e' = expr builder e 
-              and tmp = llit_helper "0" in
+              and tmp = llit_helper builder "0" in
               ignore(match op with
                 A.Neg -> L.build_call lneg_func [| tmp; e' |] "__gmpz_neg" builder
               | A.Not -> L.build_call lnot_func [| tmp; e' |] "lnot_func" builder 
@@ -478,7 +490,7 @@ let translate (globals, functions) =
               let e1' = expr builder e1
               and e2' = expr builder e2
               and e3' = expr builder e3 
-              and out = llit_helper "0" in
+              and out = llit_helper builder "0" in
               ignore((match o1, o2 with
                   A.Lpw, A.Pmd ->
                       L.build_call lpowmod_func [| out; e1'; e2'; e3' |] "__gmpz_powm" builder
@@ -506,15 +518,15 @@ let translate (globals, functions) =
           L.build_call lprint_func (match e with
             SId s -> [| (L.build_in_bounds_gep (lookup s)
                         [| L.const_int i32_t 0 |] "" builder) |]
-          | SLintlit i -> [| llit_helper i |]
+          | SLintlit i -> [| llit_helper builder i |]
           | _     -> [| expr builder ptr |]) "printl" builder
       | SCall ("tolint", [e]) -> (* allocate some lint space and init with value *)
-          let space = L.build_alloca mpz_t "tmp_lint" builder in
+          let space = entry_alloca mpz_t "tmp_lint" in
           let ptr   = L.build_in_bounds_gep space [| zero |] "" builder 
-          and e'    = expr builder e in
+          and e'    = L.build_sext (expr builder e) i64_t "tolint_ext" builder in
           ignore(L.build_call lcast_func [| ptr; e' |] "__gmpz_init_set_si" builder); ptr
       | SCall ("random", [e1;e2]) ->
-          let rnd = llit_helper "0"
+          let rnd = llit_helper builder "0"
           and sed = expr builder e1
           and max = expr builder e2 in 
           ignore(L.build_call l_rand_func [| rnd; sed; max |] "rand_func" builder); rnd
@@ -523,7 +535,7 @@ let translate (globals, functions) =
           L.build_call decode_func [| e' |] "decode" builder
       | SCall ("encode", [e]) ->
           let e' = expr builder e 
-          and ret_space = L.build_alloca mpz_t "" builder in
+          and ret_space = entry_alloca mpz_t "" in
           let ret_ptr = L.build_in_bounds_gep ret_space [| zero |] "" builder in
           ignore(L.build_call encode_func [| ret_ptr; e' |] "encode" builder); ret_ptr
       | SCall (f, args) ->
@@ -534,15 +546,16 @@ let translate (globals, functions) =
 	 let llargs = List.rev (List.map (fun (ty, se) -> match ty with
                               A.Lint -> L.build_load (expr builder (ty, se)) "lint_param" builder
                             | A.Point -> L.build_load (expr builder (ty, se)) "pt_param" builder
+                            | A.Poly -> L.build_load (expr builder (ty, se)) "curve_param" builder
                             | _      -> expr builder (ty, se)) (List.rev args)) in
 	 let result = (match fdecl.styp with
                         A.Void -> ""
                       | _ -> f ^ "_result") in
      let llargs = (match fdecl.styp with
-                    A.Lint -> let space = L.build_alloca mpz_t "sret_space" builder 
+                    A.Lint -> let space = entry_alloca mpz_t "sret_space"
                               in 
                               L.build_in_bounds_gep space [| zero |] "" builder :: llargs
-                  | A.Point -> let space = L.build_alloca point_t "sret_space" builder 
+                  | A.Point -> let space = entry_alloca point_t "sret_space"
                               in 
                               L.build_in_bounds_gep space [| zero |] "" builder :: llargs
                   | _      -> llargs) in
@@ -564,7 +577,10 @@ let translate (globals, functions) =
        after the one generated by this call) *)
 
     let rec stmt builder = function
-        SBlock sl -> List.fold_left stmt builder sl
+        SBlock sl -> (* skip anything after a return *)
+          List.fold_left (fun b s -> match L.block_terminator (L.insertion_block b) with
+              Some _ -> b
+            | None   -> stmt b s) builder sl
       | SExpr e -> ignore(expr builder e); builder
       | SReturn e -> ignore(match fdecl.styp with
                               (* Special "return nothing" instr *)
@@ -645,7 +661,9 @@ let translate (globals, functions) =
     (* Add a return if the last block falls off the end *)
     add_terminal builder (match fdecl.styp with
         A.Void -> L.build_ret_void
-      | t -> L.build_ret (L.const_int (ltype_of_typ t) 0))
+      | (A.Lint | A.Point) as t -> (* these return a pointer to the result *)
+          L.build_ret (L.const_null (L.pointer_type (ltype_of_typ t)))
+      | t -> L.build_ret (L.const_null (ltype_of_typ t)))
 
   in
 
